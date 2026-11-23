@@ -4,9 +4,20 @@ Generate a Unicode coverage file for OpenType fonts.
 
 This script analyzes one or more font files and produces a formatted text
 document showing Unicode character coverage organized by Unicode blocks.
+
+With --recursive, it scans a folder (and all subfolders) for .ttf/.otf files
+and writes one .txt file and one .rtf file per font into an output folder,
+mirroring the subfolder structure of the input folder. The .rtf file uses
+the analyzed font itself (it must be installed to show the real glyphs).
+
+example usage recursively:
+python generate_font_coverage.py -r Desktop/fonts -o Desktop/coverages
+
 """
 
 import argparse
+import contextlib
+import io
 import math
 import sys
 import unicodedata
@@ -592,6 +603,175 @@ def load_and_validate_fonts(font_paths):
     return font_name, fonts
 
 
+FONT_EXTENSIONS = {".ttf", ".otf"}
+RTF_FONT_SIZE_PT = 20
+RTF_MARGIN_TWIPS = 720  # 0.5 inch
+RTF_MIN_PAPER_TWIPS = 12240  # 8.5 inch
+RTF_MAX_PAPER_TWIPS = 31680  # 22 inch (Word limit)
+
+
+def generate_coverage(font_paths, args):
+    """Load fonts and write the coverage document to stdout.
+
+    Returns a dict with family, style and unitsPerEm of the first font.
+    """
+    font_name, fonts = load_and_validate_fonts(font_paths)
+    try:
+        first_font = next(iter(fonts.values()))
+        info = {
+            "family": get_font_family(first_font) or "Unknown",
+            "style": get_font_style(first_font) or "Regular",
+            "upm": first_font["head"].unitsPerEm,
+        }
+
+        codepoints = extract_and_merge_codepoints(fonts)
+
+        if ord(args.combining_base) not in codepoints:
+            eprintf(f"Combining base ({args.combining_base}) not found in font.")
+            sys.exit(1)
+
+        codepoints = build_codepoints_table(fonts, codepoints)
+
+        gen_coverage_file(
+            args.combining_base,
+            args.show_gaps,
+            args.show_position_headers,
+            font_name,
+            codepoints,
+        )
+        return info
+    finally:
+        for font in fonts.values():
+            font.close()
+
+
+def rtf_escape(text):
+    """Escape text for RTF. Non-ASCII characters become \\uN? sequences."""
+    out = []
+    for ch in text:
+        cp = ord(ch)
+        if ch in "\\{}":
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\par\n")
+        elif 0x20 <= cp <= 0x7E:
+            out.append(ch)
+        else:
+            if cp > 0xFFFF:
+                cp -= 0x10000
+                units = [0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)]
+            else:
+                units = [cp]
+            for unit in units:
+                if unit > 32767:
+                    unit -= 65536  # RTF uses signed 16-bit values
+                out.append(f"\\u{unit}?")
+    return "".join(out)
+
+
+def build_rtf(text, info, size_pt):
+    """Build an RTF document that shows text in the analyzed font."""
+    font_name = rtf_escape(info["family"].replace(";", ""))
+    style = info["style"].lower()
+    bold = "\\b" if "bold" in style else ""
+    italic = "\\i" if ("italic" in style or "oblique" in style) else ""
+
+    # Make the page wide enough, so that no line wraps: one column is
+    # 1024 font units wide in the text layout.
+    column_pt = size_pt * 1024 / info["upm"]
+    longest = max((len(line) for line in text.split("\n")), default=0)
+    width = int((longest + 2) * column_pt * 20) + 2 * RTF_MARGIN_TWIPS
+    width = min(max(width, RTF_MIN_PAPER_TWIPS), RTF_MAX_PAPER_TWIPS)
+
+    return (
+        "{\\rtf1\\ansi\\ansicpg1252\\uc1\\deff0\n"
+        f"{{\\fonttbl{{\\f0\\fmodern\\fcharset0 {font_name};}}}}\n"
+        f"\\paperw{width}\\paperh15840"
+        f"\\margl{RTF_MARGIN_TWIPS}\\margr{RTF_MARGIN_TWIPS}"
+        f"\\margt{RTF_MARGIN_TWIPS}\\margb{RTF_MARGIN_TWIPS}\n"
+        f"\\pard\\plain\\f0\\fs{size_pt * 2}{bold}{italic} "
+        f"{rtf_escape(text)}"
+        "}\n"
+    )
+
+
+def find_font_files(root):
+    """Find all .ttf and .otf files under root, recursively."""
+    return sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in FONT_EXTENSIONS
+    )
+
+
+def output_path_for(font_path, root, output_dir, used):
+    """Mirror the folder structure of root inside output_dir."""
+    relative_dir = font_path.parent.relative_to(root)
+    out_path = output_dir / relative_dir / (font_path.stem + ".txt")
+    # Foo.ttf and Foo.otf in the same folder would give the same name.
+    if out_path in used:
+        out_path = output_dir / relative_dir / (font_path.name + ".txt")
+    used.add(out_path)
+    return out_path
+
+
+def run_recursive(args):
+    """Write one coverage .txt file per font found under a folder."""
+    if len(args.font_paths) != 1:
+        eprintf("Error: --recursive needs exactly one folder.")
+        sys.exit(1)
+
+    root = Path(args.font_paths[0])
+    if not root.is_dir():
+        eprintf(f"Error: Not a folder: {root}")
+        sys.exit(1)
+
+    font_files = find_font_files(root)
+    if not font_files:
+        eprintf(f"Error: No .ttf or .otf files found in {root}")
+        sys.exit(1)
+
+    output_dir = Path(args.output_dir)
+    used = set()
+    failed = []
+
+    for number, font_path in enumerate(font_files, 1):
+        out_path = output_path_for(font_path, root, output_dir, used)
+        rtf_path = out_path.with_suffix(".rtf")
+        eprintf(f"\n[{number}/{len(font_files)}] {font_path}")
+
+        try:
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                info = generate_coverage([font_path], args)
+            text = buffer.getvalue()
+
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(text, encoding="utf-8")
+            rtf_path.write_text(
+                build_rtf(text, info, RTF_FONT_SIZE_PT), encoding="ascii"
+            )
+        except (SystemExit, Exception) as e:
+            # load_and_validate_fonts() calls sys.exit() on bad fonts;
+            # in batch mode we log the failure and go on with the next font.
+            if not isinstance(e, SystemExit):
+                eprintf(f"Error: {e}")
+            eprintf(f"  FAILED: {font_path}")
+            out_path.unlink(missing_ok=True)
+            rtf_path.unlink(missing_ok=True)
+            failed.append(font_path)
+            continue
+
+        eprintf(f"  Written: {out_path}")
+        eprintf(f"  Written: {rtf_path}")
+
+    eprintf(f"\nDone: {len(font_files) - len(failed)} written, {len(failed)} failed.")
+    for font_path in failed:
+        eprintf(f"  Failed: {font_path}")
+    if failed:
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Generate Unicode coverage file for a font"
@@ -599,7 +779,28 @@ def main():
     parser.add_argument(
         "font_paths",
         nargs="+",
-        help="Font file paths; they will be searched in order for codepoints",
+        help=(
+            "Font file paths; they will be searched in order for codepoints. "
+            "With --recursive: one folder to scan."
+        ),
+    )
+    parser.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help=(
+            "Scan a folder and its subfolders for .ttf/.otf files and write "
+            "one .txt and one .rtf file per font (default: off)"
+        ),
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        default="coverage_output",
+        help=(
+            "Output folder for --recursive; subfolder structure is mirrored. "
+            "Existing files are overwritten (default: coverage_output)"
+        ),
     )
     parser.add_argument(
         "--combining-base",
@@ -618,23 +819,10 @@ def main():
     )
     args = parser.parse_args()
 
-    font_name, fonts = load_and_validate_fonts(args.font_paths)
-
-    codepoints = extract_and_merge_codepoints(fonts)
-
-    if ord(args.combining_base) not in codepoints:
-        eprintf(f"Combining base ({args.combining_base}) not found in font.")
-        sys.exit(1)
-
-    codepoints = build_codepoints_table(fonts, codepoints)
-
-    gen_coverage_file(
-        args.combining_base,
-        args.show_gaps,
-        args.show_position_headers,
-        font_name,
-        codepoints,
-    )
+    if args.recursive:
+        run_recursive(args)
+    else:
+        generate_coverage(args.font_paths, args)
 
 
 if __name__ == "__main__":
